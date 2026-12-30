@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import logging
 import sqlite3
 import tempfile
 import threading
@@ -29,6 +30,7 @@ ENDPOINTS = {
 }
 _COORDINATORS = {}
 _COORDINATORS_LOCK = threading.RLock()
+_LOGGER = logging.getLogger(__name__)
 
 
 class StorageError(RuntimeError):
@@ -37,7 +39,67 @@ class StorageError(RuntimeError):
 
 def _error_code(exc):
     response = getattr(exc, "response", {})
-    return str(response.get("Error", {}).get("Code", ""))
+    if not isinstance(response, dict):
+        return ""
+    error = response.get("Error", {})
+    return str(error.get("Code", "")) if isinstance(error, dict) else ""
+
+
+def _storage_diagnostic(exc, operation):
+    """Return an actionable diagnosis without exposing service text or secrets."""
+    code = _error_code(exc)
+    response = getattr(exc, "response", {})
+    metadata = response.get("ResponseMetadata", {}) if isinstance(response, dict) else {}
+    status = metadata.get("HTTPStatusCode") if isinstance(metadata, dict) else None
+    if not isinstance(status, int) or isinstance(status, bool) or not 100 <= status <= 599:
+        status = None
+    error_type = type(exc).__name__
+    if code == "NoSuchBucket":
+        diagnostic = "BUCKET_NOT_FOUND"
+        hint = "컨테이너 이름과 해당 컨테이너가 있는 리전을 확인해 주세요."
+    elif code in ("NoSuchKey", "NotFound", "404"):
+        diagnostic = "FILE_NOT_FOUND"
+        hint = "요청한 파일을 찾지 못했습니다. 기존 파일과 저장 경로를 확인해 주세요."
+    elif code in ("InvalidAccessKeyId", "InvalidToken", "ExpiredToken", "TokenRefreshRequired"):
+        diagnostic = "CREDENTIALS"
+        hint = "NHN S3 API 자격 증명의 유효 상태와 Streamlit Secrets에 입력한 키를 확인해 주세요."
+    elif code in ("SignatureDoesNotMatch", "InvalidSignatureException"):
+        diagnostic = "SIGNATURE"
+        hint = "접근 키와 비밀 키가 한 쌍인지, 리전 설정이 맞는지 확인해 주세요."
+    elif code in ("AuthorizationHeaderMalformed", "IllegalLocationConstraintException", "PermanentRedirect", "301") or status in (301, 307):
+        diagnostic = "REGION"
+        hint = "컨테이너의 실제 리전과 Streamlit Secrets의 region 설정을 대조해 주세요."
+    elif code in ("RequestTimeTooSkewed", "RequestExpired"):
+        diagnostic = "CLOCK"
+        hint = "앱 실행 서버의 시각과 인증 설정을 확인해 주세요."
+    elif code in ("AccessDenied", "Forbidden", "403") or status in (401, 403):
+        diagnostic = "ACCESS_DENIED"
+        hint = "접근이 거부되었습니다. S3 API 자격 증명의 상태와 해당 컨테이너의 읽기·쓰기 권한을 확인해 주세요."
+    elif code in ("SlowDown", "ServiceUnavailable", "InternalError", "RequestTimeout", "RequestTimeoutException", "Throttling", "ThrottlingException") or status == 429 or (status is not None and status >= 500):
+        diagnostic = "SERVICE_TEMPORARY"
+        hint = "저장소 응답이 지연되거나 일시적으로 실패했습니다. 잠시 후 다시 연결을 확인해 주세요."
+    elif error_type in ("ConnectTimeoutError", "ReadTimeoutError", "TimeoutError"):
+        diagnostic = "NETWORK_TIMEOUT"
+        hint = "저장소 응답 대기시간을 초과했습니다. 잠시 후 다시 연결을 확인해 주세요."
+    elif error_type in ("EndpointConnectionError", "ConnectionClosedError", "ProxyConnectionError", "ConnectionError", "gaierror"):
+        diagnostic = "NETWORK_CONNECTION"
+        hint = "앱 실행 서버에서 저장소에 연결하지 못했습니다. 리전 주소와 서버의 통신 상태를 확인해 주세요."
+    elif error_type == "SSLError":
+        diagnostic = "TLS_CONNECTION"
+        hint = "저장소와 보안 연결을 맺지 못했습니다. 서버의 인증서·프록시 설정을 확인해 주세요."
+    elif error_type in ("NoCredentialsError", "PartialCredentialsError"):
+        diagnostic = "CREDENTIALS_MISSING"
+        hint = "Streamlit Secrets의 nhn_storage 설정에 S3 접근 키와 비밀 키가 모두 있는지 확인해 주세요."
+    elif status == 404:
+        diagnostic = "RESOURCE_NOT_FOUND"
+        hint = "저장소 또는 파일을 찾지 못했습니다. 컨테이너, 리전과 기존 파일 경로를 확인해 주세요."
+    else:
+        diagnostic = "UNCLASSIFIED"
+        hint = "상세 원인 확인이 필요합니다. 아래 진단 코드를 관리자에게 전달해 주세요."
+    # Never log str(exc), response bodies, keys, object paths or credentials.
+    _LOGGER.warning("NHN storage failure operation=%s diagnostic=%s http_status=%s", operation, diagnostic, status)
+    status_text = f" HTTP {status}" if status is not None else ""
+    return f"{hint} [NHN/{operation}/{diagnostic}{status_text}]"
 
 
 def _file_type(raw):
@@ -123,7 +185,7 @@ class NhnObjectStorage:
                 return None
             if isinstance(exc, StorageError):
                 raise
-            raise StorageError("저장소에서 파일을 읽지 못했습니다. 리전·키·접근 권한과 인터넷 연결을 확인해 주세요.") from None
+            raise StorageError("저장소에서 파일을 읽지 못했습니다. " + _storage_diagnostic(exc, "READ")) from None
 
     def write(self, key, raw, content_type="application/octet-stream"):
         raw = bytes(raw)
@@ -132,7 +194,7 @@ class NhnObjectStorage:
                 Bucket=self.bucket, Key=self._full_key(key), Body=raw,
                 ContentType=content_type,
             )
-        except Exception:
+        except Exception as exc:
             # A timeout may occur after the server accepted the PUT. A verified
             # read resolves that ambiguity without another write.
             try:
@@ -140,7 +202,9 @@ class NhnObjectStorage:
                     return
             except StorageError:
                 pass
-            raise StorageError("저장소 저장 결과를 확인하지 못했습니다. 저장 완료로 처리하지 않았습니다. 연결을 확인해 주세요.") from None
+            if isinstance(exc, StorageError):
+                raise
+            raise StorageError("저장소 저장 결과를 확인하지 못했습니다. 저장 완료로 처리하지 않았습니다. " + _storage_diagnostic(exc, "WRITE")) from None
 
     def save_bytes(self, raw, *, category="files"):
         raw = bytes(raw)
@@ -379,3 +443,4 @@ def legacy_photo_bytes(value):
     if isinstance(value, str) and value.startswith(PHOTO_REF):
         raise StorageError("이 사진을 읽으려면 NHN 저장소 설정이 필요합니다.")
     return base64.b64decode(value, validate=True)
+
